@@ -800,6 +800,9 @@ def test_accuracy_foreach_pow_bool_base(exponent):
     device = flag_gems.device
     inp = [torch.tensor([True, True, False], dtype=torch.bool, device=device)]
     ref_inp = [to_reference(t) for t in inp]
+    # muDNN PowScalar rejects bool bases; CPU ATen defines the contract here.
+    if inp[0].device.type == "musa":
+        ref_inp = [t.cpu() for t in ref_inp]
 
     res = _gems("_foreach_pow.Scalar")(inp, exponent)
     ref = _foreach_ref(torch._foreach_pow, ref_inp, exponent)
