@@ -15,6 +15,7 @@
 import importlib
 import itertools
 import random
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -46,6 +47,10 @@ _SKIP_FP64 = pytest.mark.skipif(
 )
 _SKIP_COMPLEX = pytest.mark.skipif(
     not complex_is_supported, reason="Complex tensors are not supported on this backend"
+)
+_SKIP_CUDA_PROFILER_ON_NPU = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="CUDA profiler cannot measure NPU kernel launches",
 )
 
 
@@ -460,10 +465,19 @@ def to_cpu(res, ref):
     return res
 
 
-def gems_assert_close(res, ref, dtype, equal_nan=False, reduce_dim=1, atol=1e-4):
-    res = to_cpu(res, ref)
+def gems_assert_close(
+    res, ref, dtype, equal_nan=False, reduce_dim=1, atol=1e-4, *, torch_tolerances=None
+):
+    if torch_tolerances is None:
+        res = to_cpu(res, ref)
     flag_gems.testing.assert_close(
-        res, ref, dtype, equal_nan=equal_nan, reduce_dim=reduce_dim, atol=atol
+        res,
+        ref,
+        dtype,
+        equal_nan=equal_nan,
+        reduce_dim=reduce_dim,
+        atol=atol,
+        torch_tolerances=torch_tolerances,
     )
 
 
@@ -546,3 +560,15 @@ def gems_log_logger(fn):
     packages are imported under their short name.
     """
     return fn.__module__
+
+
+@contextmanager
+def scoped_reduction_registration(*ops):
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = flag_gems.current_work_registrar
+    try:
+        flag_gems.only_enable(lib=lib, include=list(ops))
+        yield
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
