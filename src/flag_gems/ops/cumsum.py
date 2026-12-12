@@ -241,6 +241,29 @@ def _scan_transposed_fp32(
 def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
     if not isinstance(dim, int):
         raise TypeError("scan dim must be an integer")
+    # Contiguous last-axis scans need neither normalization of a dimension
+    # list nor a materialized input. Keep this fast path limited to the exact
+    # FP32 and signed INT32 widening contracts; other dtypes and out/in-place
+    # use the common validator below.
+    if device == "musa" and out is None and inp.ndim and dim in (-1, inp.ndim - 1):
+        in_dtype = inp.dtype
+        if (
+            (in_dtype == torch.float32 and dtype in (None, torch.float32))
+            or (in_dtype == torch.int32 and dtype in (None, torch.int64))
+        ) and inp.is_contiguous():
+            shape = inp.shape
+            numel = inp.numel()
+            if numel:
+                n = shape[-1]
+                result_dtype = torch.int64 if in_dtype == torch.int32 else in_dtype
+                input_device = inp.device
+                result = torch.empty(shape, dtype=result_dtype, device=input_device)
+                if torch_device_fn.current_device() == input_device.index:
+                    reduce_then_scan_row(inp, result, numel // n, n, result_dtype)
+                    return result
+                with torch_device_fn.device(input_device):
+                    reduce_then_scan_row(inp, result, numel // n, n, result_dtype)
+                    return result
     dims = normalize_dims(inp, dim)
     original_shape = inp.shape
     if dtype is None and out is not None:
