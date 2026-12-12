@@ -165,3 +165,35 @@ def test_operator_contract_cumsum_empty_scalar_and_chunks(shape, dim):
         expected.dtype,
         torch_tolerances=(None, None),
     )
+
+
+@pytest.mark.cumsum
+@pytest.mark.skipif(flag_gems.vendor_name != "mthreads", reason="MUSA scan fast path")
+@pytest.mark.parametrize("rows,columns", [(17, 3), (513, 48), (4096, 17), (4097, 17)])
+def test_mthreads_cumsum_dense_transpose_output_layout(rows, columns):
+    storage = (torch.arange(columns * rows + 1, dtype=torch.float32) % 31) / 16
+    host = storage[1:].view(columns, rows).T
+    x = storage.to(flag_gems.device)[1:].view(columns, rows).T
+    assert x.stride() == host.stride()
+    with flag_gems.use_gems(include=["cumsum"]):
+        assert "cumsum" in flag_gems.all_registered_keys()
+        result = torch.ops.aten.cumsum.default(x, -2)
+    ref = torch.cumsum(host, -2)
+    assert result.is_contiguous() and result.stride() == ref.stride()
+    utils.gems_assert_close(result.cpu(), ref, ref.dtype)
+
+
+@pytest.mark.cumsum
+@pytest.mark.skipif(flag_gems.vendor_name != "mthreads", reason="MUSA scan fast path")
+@pytest.mark.parametrize("shape,dim", [((16, 257), 1), ((2, 16385), -1), ((4097, 3), 0)])
+def test_mthreads_cumsum_int32_widened_loads(shape, dim):
+    host = torch.full(shape, 2**30, dtype=torch.int32)
+    x = host.to(flag_gems.device)
+    with flag_gems.use_gems(include=["cumsum"]):
+        assert "cumsum" in flag_gems.all_registered_keys()
+        default = torch.ops.aten.cumsum.default(x, dim)
+        explicit = torch.ops.aten.cumsum.default(x, dim, dtype=torch.int64)
+    ref = torch.cumsum(host, dim, dtype=torch.int64)
+    assert default.dtype == explicit.dtype == torch.int64
+    utils.gems_assert_equal(default.cpu(), ref)
+    utils.gems_assert_equal(explicit.cpu(), ref)
