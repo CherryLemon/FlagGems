@@ -155,7 +155,7 @@ def test_native_layer_norm(shape, normalized_shape, dtype, affine, caplog):
     assert len(result) == len(ref_result) == 3
     stats_dtype = (
         torch.float32
-        if flag_gems.vendor_name in ("hygon", "metax", "nvidia", "thead")
+        if flag_gems.vendor_name in ("hygon", "metax", "mthreads", "nvidia", "thead")
         else dtype
     )
     for index, (actual, expected, expected_dtype) in enumerate(
@@ -164,6 +164,31 @@ def test_native_layer_norm(shape, normalized_shape, dtype, affine, caplog):
         if flag_gems.vendor_name in ("metax", "nvidia", "thead") and index > 0:
             assert actual.dtype == torch.float32
         utils.gems_assert_close(actual, expected, expected_dtype)
+
+
+@pytest.mark.native_layer_norm
+@pytest.mark.parametrize(
+    "shape,dtype",
+    [
+        ((2, 4096), torch.float32),
+        ((2, 65537), torch.float32),
+        ((2, 524289), torch.float32),
+        ((4096, 1024), torch.bfloat16),
+    ],
+)
+def test_native_layer_norm_mthreads_outlier_mean(shape, dtype):
+    if flag_gems.vendor_name != "mthreads":
+        pytest.skip("MThreads forward paths only")
+
+    inp = torch.full(shape, 3, dtype=dtype, device=flag_gems.device)
+    inp[:, 0] = 1e8
+    normalized_shape = shape[1:]
+
+    _, ref_mean, _ = torch.ops.aten.native_layer_norm.default(
+        utils.to_reference(inp, True), normalized_shape, None, None, 1e-5
+    )
+    _, mean, _ = flag_gems.native_layer_norm(inp, normalized_shape)
+    utils.gems_assert_close(mean, ref_mean, torch.float32)
 
 
 @pytest.mark.layer_norm_backward
@@ -269,7 +294,7 @@ def test_native_layer_norm_statistics(shape, dtype):
     reduce_dim = math.prod(normalized_shape)
     stats_dtype = (
         torch.float32
-        if flag_gems.vendor_name in ("hygon", "metax", "nvidia", "thead")
+        if flag_gems.vendor_name in ("hygon", "metax", "mthreads", "nvidia", "thead")
         else dtype
     )
     utils.gems_assert_close(res_out, ref_out, dtype)
@@ -280,7 +305,7 @@ def test_native_layer_norm_statistics(shape, dtype):
 @pytest.mark.layer_norm
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_layer_norm_statistics_dtype_matches_aten(dtype):
-    if flag_gems.vendor_name not in ("metax", "nvidia"):
+    if flag_gems.vendor_name not in ("metax", "mthreads", "nvidia"):
         pytest.skip("backend follows its own statistics dtype contract")
     inp = torch.randn((64, 32), dtype=dtype, device=flag_gems.device)
     _, mean, rstd = flag_gems.layer_norm(inp, (32,), None, None, 1e-5)
@@ -529,12 +554,14 @@ def test_layer_norm_backward_from_forward(shape, normalized_shape, dtype, wb_non
     M = res_inp.numel() // N
     utils.gems_assert_close(res_out, ref_out, dtype)
 
-    if flag_gems.vendor_name in ("enflame", "nvidia"):
-        # CPU low-precision backward under-accumulates the weight/bias reduction;
-        # recompute an fp64 reference from the kernel's own forward statistics.
-        # nvidia hits the same problem under --ref cpu: torch's CPU bf16 path is
-        # ~1% off over M=8192, and with an in-dtype reference that error would be
-        # attributed to the backward kernel instead of the reference.
+    if flag_gems.vendor_name in ("enflame", "nvidia") or (
+        flag_gems.vendor_name == "mthreads"
+        and cfg.TO_CPU
+        and not wb_none
+        and dtype in (torch.float16, torch.bfloat16)
+    ):
+        # The low-precision CPU affine reductions can be inaccurate over many
+        # rows. Reuse the saved forward statistics and upcast the backward reference.
         ref_in_grad, ref_weight_grad, ref_bias_grad = (
             torch.ops.aten.native_layer_norm_backward(
                 utils.to_reference(res_grad, True),
@@ -935,15 +962,21 @@ def test_layer_norm_empty_rows():
 
 @pytest.mark.native_layer_norm
 @pytest.mark.parametrize("width", [2, 130, 4097])
+@utils._SKIP_FP64
 def test_operator_contract_layer_norm_fp64(width):
     x = ((torch.arange(width, dtype=torch.float64) % 2) + 1e10).reshape(1, width)
     expected = torch.native_layer_norm(x, (width,), None, None, 1e-5)
-    actual = flag_gems.native_layer_norm(
-        x.to(flag_gems.device), (width,), None, None, 1e-5
-    )
+    device_x = x.to(flag_gems.device)
+    assert device_x.dtype == torch.float64, "device transfer changed the FP64 fixture"
+    actual = flag_gems.native_layer_norm(device_x, (width,), None, None, 1e-5)
     for got, ref in zip(actual, expected):
         assert got.dtype == torch.float64
-        torch.testing.assert_close(got.cpu(), ref, atol=1e-5, rtol=1e-5)
+        utils.gems_assert_close(
+            got.cpu(),
+            ref,
+            ref.dtype,
+            torch_tolerances=(1e-5, 1e-5),
+        )
 
 
 @pytest.mark.native_layer_norm
@@ -955,10 +988,17 @@ def test_operator_contract_layer_norm_empty_statistics(shape, norm):
     expected = torch.native_layer_norm(x, norm, None, None, 1e-5)
     actual = flag_gems.native_layer_norm(x.to(flag_gems.device), norm, None, None, 1e-5)
     for got, ref in zip(actual, expected):
-        torch.testing.assert_close(got.cpu(), ref, equal_nan=True)
+        utils.gems_assert_close(
+            got.cpu(),
+            ref,
+            ref.dtype,
+            equal_nan=True,
+            torch_tolerances=(None, None),
+        )
 
 
 @pytest.mark.layer_norm_backward
+@utils._SKIP_FP64
 def test_operator_contract_layer_norm_fp64_backward():
     x_ref = (torch.randn(2, 17, dtype=torch.float64) + 1e4).requires_grad_()
     w_ref = torch.randn(17, dtype=torch.float64, requires_grad=True)
@@ -970,9 +1010,71 @@ def test_operator_contract_layer_norm_fp64_backward():
         g_ref,
     )
     x, w, b, g = [t.detach().to(flag_gems.device) for t in (x_ref, w_ref, b_ref, g_ref)]
+    assert all(
+        t.dtype == torch.float64 for t in (x, w, b, g)
+    ), "device transfer changed an FP64 fixture"
     _, mean, rstd = flag_gems.native_layer_norm(x, (17,), w, b, 1e-5)
     actual = flag_gems.layer_norm_backward(
         g, x, (17,), mean, rstd, w, b, (True, True, True)
     )
     for got, ref in zip(actual, expected):
-        torch.testing.assert_close(got.cpu(), ref, atol=1e-8, rtol=1e-8)
+        utils.gems_assert_close(
+            got.cpu(),
+            ref,
+            ref.dtype,
+            torch_tolerances=(1e-8, 1e-8),
+        )
+
+
+@pytest.mark.native_layer_norm
+@pytest.mark.layer_norm_backward
+def test_operator_contract_layer_norm_fp32_forward_backward():
+    generator = torch.Generator().manual_seed(11442)
+    x = torch.randn(2, 17, generator=generator, dtype=torch.float32)
+    grad = torch.randn(2, 17, generator=generator, dtype=x.dtype)
+    w = torch.randn(17, generator=generator, dtype=x.dtype)
+    b = torch.randn(17, generator=generator, dtype=x.dtype)
+    norm = (x.size(-1),)
+    expected = torch.native_layer_norm(x, norm, w, b, 1e-5)
+    xd, wd, bd, gd = [t.to(flag_gems.device) for t in (x, w, b, grad)]
+    assert all(t.dtype == torch.float32 for t in (xd, wd, bd, gd))
+    actual = flag_gems.native_layer_norm(xd, norm, wd, bd, 1e-5)
+    for got, ref in zip(actual, expected):
+        utils.gems_assert_close(got, ref, x.dtype)
+    mask = (True, True, True)
+    expected = torch.ops.aten.native_layer_norm_backward(
+        grad, x, norm, expected[1], expected[2], w, b, mask
+    )
+    actual = flag_gems.layer_norm_backward(
+        gd, xd, norm, actual[1], actual[2], wd, bd, mask
+    )
+    for got, ref in zip(actual, expected):
+        utils.gems_assert_close(got, ref, x.dtype)
+
+
+@pytest.mark.native_layer_norm
+@pytest.mark.parametrize("width", [4, 8, 16, 32])
+@pytest.mark.parametrize("affine", [False, True])
+def test_operator_contract_layer_norm_narrow_fp32_rows(width, affine):
+    col = torch.arange(width, dtype=torch.float32)
+    centered = (col - (width - 1) / 2) / 8
+    # Different means and variances detect accidentally broadcasting either
+    # statistic from one row across the other.
+    x = torch.stack((centered - 0.375, centered * 2 + 0.625))
+    w = 0.5 + col / width if affine else None
+    b = (col.remainder(5) - 2) / 16 if affine else None
+    expected = torch.native_layer_norm(x, (width,), w, b, 1e-5)
+
+    xd = x.to(flag_gems.device)
+    wd = None if w is None else w.to(flag_gems.device)
+    bd = None if b is None else b.to(flag_gems.device)
+    y, mean, rstd = flag_gems.native_layer_norm(xd, (width,), wd, bd, 1e-5)
+    observed = (y.cpu(), mean.cpu(), rstd.cpu())
+
+    for got, ref in zip(observed, expected):
+        assert got.dtype == ref.dtype == torch.float32
+        utils.gems_assert_close(got, ref, torch.float32)
+    reconstructed = (x - observed[1]) * observed[2]
+    if affine:
+        reconstructed = reconstructed * w + b
+    utils.gems_assert_close(observed[0], reconstructed, torch.float32)
